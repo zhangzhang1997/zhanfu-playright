@@ -22,20 +22,24 @@ from headed_mode import ensure_headed_mode
 API_RETRY = 5
 API_RETRY_INTERVAL = 3
 API_TIMEOUT = 30
-CLIENT_POLL_INTERVAL = 1
-CLIENT_POLL_MAX = 8  # CheckClientOpen 最多 8s（1s×8）
-CHECK_CLIENT_OPEN_TIMEOUT_SEC = 8
-LOGIN_PROBE_INTERVAL = 1
-LOGIN_PROBE_MAX = 8  # GetBrowserList 登录探测最多 8s
+CLIENT_POLL_INTERVAL = 0.5  # GetBrowserList 就绪轮询间隔
+CLIENT_POLL_MAX = 16  # 约 8s（0.5s×16）
+CHECK_CLIENT_OPEN_TIMEOUT_SEC = 8  # 兼容旧名；实际用 GetBrowserList
+LOGIN_PROBE_INTERVAL = 0.5
+LOGIN_PROBE_MAX = 16  # GetBrowserList 登录探测约 8s
+HTTP_PROBE_TIMEOUT = 1.5  # 单次通断/列表探测超时
+KILL_WAIT_MAX_SEC = 1.0  # taskkill 后最多等待进程退出
 AFTER_OPEN_BROWSER_WAIT = 15
 AFTER_CREATE_WAIT = 8
 GET_MALL_RETRY = 15
 GET_MALL_INTERVAL = 4
 GET_WD_RETRY = 10
 GET_WD_INTERVAL = 5
+GET_WD_PROBE_TIMEOUT_SEC = 5  # OpenBrowser 前探测是否已开：只请求 1 次、超时 5s
 CDP_RETRIES = 8
 CDP_DELAY = 1.5
-PORT_TCP_TIMEOUT_MS = 120_000
+PORT_TCP_TIMEOUT_MS = 30_000  # 冷启动后等 API 端口，30s 足够
+PORT_TCP_POLL_SEC = 0.4
 
 API_DEFAULT_PORT = 12678
 
@@ -157,7 +161,10 @@ def _resolve_from_saved_install_dir() -> Optional[tuple[str, str]]:
 
 
 def resolve_zhanfu_exe(folder_path: Optional[str] = None) -> tuple[str, str]:
-    """自动解析站斧安装目录：api_port.json > 桌面快捷方式 > 常见安装路径 > CLI 覆盖。"""
+    """自动解析站斧安装目录：api_port.json > 桌面快捷方式 > 常见安装路径 > CLI/客户提供。
+
+    快捷方式与常见目录均未命中时抛出 FileNotFoundError，由调用方/Agent 向客户索要安装目录。
+    """
     if platform.system() == "Windows":
         saved = _resolve_from_saved_install_dir()
         if saved:
@@ -180,15 +187,20 @@ def resolve_zhanfu_exe(folder_path: Optional[str] = None) -> tuple[str, str]:
         if folder_path:
             exe = os.path.join(folder_path, "站斧.exe")
             if os.path.isfile(exe):
-                print(f"[路径] 从 --folder-path 覆盖: {folder_path}")
+                print(f"[路径] 从 --folder-path / 客户提供覆盖: {folder_path}")
                 save_install_dir(folder_path)
                 return folder_path, exe
+            raise FileNotFoundError(
+                f"客户提供的安装目录无效：{folder_path}（目录内未找到 站斧.exe）。"
+                "请重新提供含 站斧.exe 的安装文件夹路径。"
+            )
 
         searched = "\n  - ".join(install_folders)
         raise FileNotFoundError(
-            "未找到站斧.exe。已尝试：api_port.json、桌面快捷方式、"
-            f"以下安装目录均未命中：\n  - {searched}\n"
-            "请向客户提供安装目录（folder_path，目录内需含 站斧.exe）。"
+            "未找到站斧安装目录。已尝试：api_port.json、桌面「站斧」快捷方式、"
+            f"以下常见安装目录均未命中：\n  - {searched}\n"
+            "请向客户索要安装目录（folder_path，目录内需含 站斧.exe）。"
+            "禁止全盘搜索或猜测路径。"
         )
 
     if folder_path:
@@ -196,19 +208,31 @@ def resolve_zhanfu_exe(folder_path: Optional[str] = None) -> tuple[str, str]:
         if os.path.isfile(exe):
             save_install_dir(folder_path)
             return folder_path, exe
+        raise FileNotFoundError(
+            f"客户提供的安装目录无效：{folder_path}（目录内未找到 站斧.exe）。"
+        )
 
-    raise FileNotFoundError("未找到站斧可执行文件")
+    raise FileNotFoundError(
+        "未找到站斧可执行文件。请向客户索要安装目录（folder_path，目录内需含 站斧.exe）。"
+    )
 
 
 def kill_zhanfu() -> None:
-    """冷启动前关闭旧进程（API 已运行时勿调用）。"""
+    """冷启动前关闭旧进程（API 已运行时勿调用）。杀完最多等 1s，进程没了立刻继续。"""
     print("[杀进程] 正在关闭站斧.exe ...")
     if platform.system() == "Windows":
         os.system("taskkill /f /t /im 站斧.exe 2>nul")
+        deadline = time.monotonic() + KILL_WAIT_MAX_SEC
+        while time.monotonic() < deadline:
+            # tasklist 退出码 0 且含 站斧.exe 才算仍在跑
+            rc = os.system('tasklist /FI "IMAGENAME eq 站斧.exe" 2>nul | find /I "站斧.exe" >nul')
+            if rc != 0:
+                break
+            time.sleep(0.2)
     elif platform.system() == "Darwin":
         os.system("killall 站斧 2>/dev/null")
-    time.sleep(3)
-    print("[杀进程] 完成，等待 3s 后继续")
+        time.sleep(min(KILL_WAIT_MAX_SEC, 1.0))
+    print(f"[杀进程] 完成（最多等 {KILL_WAIT_MAX_SEC}s，已退出则立即可启动）")
 
 
 def _skill_dir() -> str:
@@ -341,22 +365,112 @@ def remove_mall_from_cache(mall_name: str) -> None:
     print(f"[缓存] 已删除过期条目: {mall_name}")
 
 
+def opening_malls_path() -> str:
+    return os.path.join(_skill_dir(), "opening_malls.json")
+
+
+def load_opening_malls() -> list[str]:
+    path = opening_malls_path()
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        malls = data.get("malls") if isinstance(data, dict) else None
+        if not isinstance(malls, list):
+            return []
+        return [str(name) for name in malls if name]
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def _write_opening_malls(malls: list[str]) -> None:
+    path = opening_malls_path()
+    payload = {
+        "malls": list(dict.fromkeys(malls)),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def is_mall_in_opening_intent(mall_name: str) -> bool:
+    return mall_name in load_opening_malls()
+
+
+def add_opening_mall(mall_name: str) -> None:
+    malls = load_opening_malls()
+    if mall_name in malls:
+        print(f"[打开意图] 已存在: {mall_name}")
+        return
+    malls.append(mall_name)
+    _write_opening_malls(malls)
+    print(f"[打开意图] 已写入 opening_malls.json: {mall_name}")
+
+
+def remove_opening_mall(mall_name: str) -> None:
+    malls = load_opening_malls()
+    if mall_name not in malls:
+        return
+    malls = [name for name in malls if name != mall_name]
+    _write_opening_malls(malls)
+    print(f"[打开意图] 已去掉: {mall_name}")
+
+
+def clear_opening_malls() -> None:
+    if not load_opening_malls():
+        return
+    _write_opening_malls([])
+    print("[打开意图] 已清空 opening_malls.json")
+
+
 def is_zhanfu_http_alive(port: int) -> bool:
-    """任意 HTTP 响应（含 ret=500 /「模块 undefined 未加载」）均视为站斧 HTTP 已开启。"""
+    """用 GetBrowserList 探测：有 HTTP 响应即视为站斧进程可达（禁止用 LoadSuccess 判断）。"""
     url = f"http://127.0.0.1:{port}"
-    payload = {"module": "WebDriverModule", "action": "CheckClientOpen"}
+    payload = {
+        "module": "WebDriverModule",
+        "action": "GetBrowserList",
+        "args": json.dumps({"page": 1, "limit": 20}),
+    }
     try:
         resp = requests.post(
             url,
             json=payload,
             headers={"Content-Type": "application/json"},
-            timeout=3,
+            timeout=HTTP_PROBE_TIMEOUT,
         )
         if resp.text and resp.text.strip():
             return True
     except requests.RequestException:
         pass
     return False
+
+
+def is_zhanfu_opened_by_browser_list(port: int) -> bool:
+    """GetBrowserList 能取到 mall_list 数据 → 站斧已打开且已登录。"""
+    url = f"http://127.0.0.1:{port}"
+    payload = {
+        "module": "WebDriverModule",
+        "action": "GetBrowserList",
+        "args": json.dumps({"page": 1, "limit": 20}),
+    }
+    try:
+        resp = requests.post(
+            url,
+            json=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=HTTP_PROBE_TIMEOUT,
+        )
+        if not (resp.text and resp.text.strip()):
+            return False
+        data = json.loads(resp.text)
+        ro = data.get("returnObj") or {}
+        if ro.get("success") is not True:
+            return False
+        malls = (ro.get("data") or {}).get("mall_list")
+        return malls is not None
+    except (requests.RequestException, json.JSONDecodeError, TypeError, ValueError):
+        return False
 
 
 def get_available_port(start: int = API_DEFAULT_PORT) -> int:
@@ -375,7 +489,7 @@ def wait_for_local_port(port: int, host: str = "127.0.0.1", timeout_ms: int = PO
     start = time.monotonic()
     while True:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(2.5)
+        sock.settimeout(1.0)
         try:
             sock.connect((host, int(port)))
             try:
@@ -392,7 +506,7 @@ def wait_for_local_port(port: int, host: str = "127.0.0.1", timeout_ms: int = PO
                 pass
         if (time.monotonic() - start) * 1000 > timeout_ms:
             raise TimeoutError(f"等待 {host}:{port} 就绪超时（{timeout_ms}ms）")
-        time.sleep(0.4)
+        time.sleep(PORT_TCP_POLL_SEC)
 
 
 class ZhanfuClient:
@@ -406,6 +520,7 @@ class ZhanfuClient:
         browser_id: str = "",
         args: str = "",
         retries: int = API_RETRY,
+        timeout: float = API_TIMEOUT,
     ) -> dict[str, Any]:
         payload = {
             "module": "WebDriverModule",
@@ -420,7 +535,7 @@ class ZhanfuClient:
                     self.base_url,
                     json=payload,
                     headers={"Content-Type": "application/json"},
-                    timeout=API_TIMEOUT,
+                    timeout=timeout,
                 )
                 if resp.status_code == 200 and resp.text:
                     return json.loads(resp.text)
@@ -436,21 +551,18 @@ class ZhanfuClient:
         max_attempts: int = CLIENT_POLL_MAX,
         interval: float = CLIENT_POLL_INTERVAL,
     ) -> bool:
-        """轮询 CheckClientOpen，最多 8s；未 success 也继续，不中断流程。"""
+        """轮询 GetBrowserList，最多 8s；能取到数据 = 站斧已打开。禁止用 LoadSuccess 判断。"""
         for attempt in range(1, max_attempts + 1):
             try:
-                data = self.call("CheckClientOpen", retries=1)
-                ro = data.get("returnObj") or {}
-                if ro.get("success") is True:
-                    print("[就绪] CheckClientOpen success=true")
+                if self.is_logged_in():
+                    print("[就绪] GetBrowserList 能取到数据，站斧已打开")
                     return True
-                msg = ro.get("msg", "")
-                print(f"[就绪] CheckClientOpen 第{attempt}次: success=false msg={msg}")
+                print(f"[就绪] GetBrowserList 第{attempt}次：尚未取到 mall_list")
             except Exception as exc:
-                print(f"[就绪] CheckClientOpen 第{attempt}次异常: {exc}")
+                print(f"[就绪] GetBrowserList 第{attempt}次异常: {exc}")
             if attempt < max_attempts:
                 time.sleep(interval)
-        print(f"[警告] CheckClientOpen {CHECK_CLIENT_OPEN_TIMEOUT_SEC}s 内未 success=true，继续向下执行")
+        print(f"[警告] GetBrowserList {CHECK_CLIENT_OPEN_TIMEOUT_SEC}s 内未取到数据，继续向下执行")
         return False
 
     def login(self, username: str, password: str, isboss: bool) -> None:
@@ -463,12 +575,13 @@ class ZhanfuClient:
         self.wait_client_ready(max_attempts=CLIENT_POLL_MAX)
 
     def is_logged_in(self) -> bool:
-        """通过 GetBrowserList 判断站斧是否已登录。"""
+        """通过 GetBrowserList 判断站斧是否已打开且已登录（能取到数据）。"""
         try:
             data = self.call(
                 "GetBrowserList",
                 args=json.dumps({"page": 1, "limit": 20}),
                 retries=1,
+                timeout=HTTP_PROBE_TIMEOUT,
             )
             ro = data.get("returnObj") or {}
             if ro.get("success") is not True:
@@ -482,8 +595,8 @@ class ZhanfuClient:
         except Exception:
             return False
 
-    def wait_for_logged_in(self, timeout_sec: int = 8) -> bool:
-        """轮询 GetBrowserList，总计最多 8s，判断能否取到 mall_list。"""
+    def wait_for_logged_in(self, timeout_sec: float = 8) -> bool:
+        """轮询 GetBrowserList，总计最多约 8s（间隔 0.5s）。"""
         interval = LOGIN_PROBE_INTERVAL
         max_attempts = max(1, int(timeout_sec / interval))
         for attempt in range(1, max_attempts + 1):
@@ -503,7 +616,7 @@ class ZhanfuClient:
         force: bool = False,
     ) -> bool:
         """
-        CheckClientOpen 之后调用：GetBrowserList 取得到则已登录；
+        GetBrowserList 取得到则站斧已打开且已登录；
         取不到则提示客户提供账号密码后 Login（isboss 固定 true）。
         返回 True 表示本次执行了 Login。
         """
@@ -615,16 +728,31 @@ class ZhanfuClient:
         print(f"[打开] mall_id={mall_id}，等待 {AFTER_OPEN_BROWSER_WAIT}s")
         time.sleep(AFTER_OPEN_BROWSER_WAIT)
 
-    def get_webdriver_port_if_open(self, mall_id: str) -> Optional[int]:
-        """目标店铺已打开时返回 WebDriverPort，否则 None。"""
+    def get_webdriver_port_if_open(
+        self,
+        mall_id: str,
+        *,
+        mall_name: Optional[str] = None,
+    ) -> Optional[int]:
+        """OpenBrowser 前探测：目标店铺已打开时返回 WebDriverPort，否则 None。
+
+        一律只请求 1 次、超时 5s；超时/异常视为未开（返回 None），调用方应继续 OpenBrowser。
+        """
+        label = mall_name or mall_id
+        print(f"[探测] GetBrowserWebDriver 单次 timeout={GET_WD_PROBE_TIMEOUT_SEC}s ({label})")
         try:
-            data = self.call("GetBrowserWebDriver", browser_id=mall_id, retries=1)
+            data = self.call(
+                "GetBrowserWebDriver",
+                browser_id=mall_id,
+                retries=1,
+                timeout=GET_WD_PROBE_TIMEOUT_SEC,
+            )
             ro = data.get("returnObj") or {}
             port = ro.get("WebDriverPort")
             if ro.get("success") and port:
                 return int(port)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[探测] GetBrowserWebDriver 超时/异常，视为未开，将 OpenBrowser: {exc}")
         return None
 
     def get_webdriver_port(self, mall_id: str) -> tuple[int, int]:
@@ -644,25 +772,33 @@ class ZhanfuClient:
             time.sleep(GET_WD_INTERVAL)
         raise RuntimeError(f"无法获取 WebDriverPort: {last_err}。{OPEN_MALL_FAIL_HINT}")
 
-    def close_browser(self, mall_id: str) -> None:
+    def close_browser(self, mall_id: str, mall_name: Optional[str] = None) -> None:
         self.call("CloseBrowser", browser_id=mall_id)
         print(f"[关闭店铺] mall_id={mall_id}")
+        if mall_name:
+            remove_opening_mall(mall_name)
 
     def exit_client(self) -> None:
         self.call("ExitClient")
+        clear_opening_malls()
         print("[退出] ExitClient")
 
 
 def probe_zhanfu_api(default_port: int = API_DEFAULT_PORT) -> Optional[int]:
-    """读取 api_port.json（无则用 default_port），单次探测；不通则返回 None（由调用方冷启动）。"""
+    """读取 api_port.json（无则用 default_port），单次 GetBrowserList 探测；不通则返回 None。
+
+    返回 None（站斧未打开）时，调用方须立刻 clear_opening_malls() 再冷启动。
+    """
     saved = load_saved_api_port()
     port = saved if saved is not None else default_port
     label = "本地记录" if saved is not None else "默认"
     if is_zhanfu_http_alive(port):
-        print(f"[探测] 站斧 API 已在运行 ({label}): {port}")
+        opened = is_zhanfu_opened_by_browser_list(port)
+        status = "已打开(能取到数据)" if opened else "HTTP可达(可能未登录)"
+        print(f"[探测] 站斧 API {status} ({label}): {port}")
         save_api_port(port)
         return port
-    print(f"[探测] {label}端口 {port} 无 HTTP 响应，需冷启动")
+    print(f"[探测] {label}端口 {port} 无 HTTP 响应，站斧未打开 → 须清空 opening_malls 后冷启动")
     return None
 
 
@@ -773,13 +909,13 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def run_maintenance(action: str, api_port: int, mall_id: Optional[str]) -> int:
+def run_maintenance(action: str, api_port: int, mall_id: Optional[str], mall_name: Optional[str] = None) -> int:
     client = ZhanfuClient(api_port)
     if action == "close-browser":
         if not mall_id:
             print("close-browser 需要 --mall-id", file=sys.stderr)
             return 1
-        client.close_browser(mall_id)
+        client.close_browser(mall_id, mall_name=mall_name)
     else:
         client.exit_client()
     print(json.dumps({"action": action, "api_port": api_port, "mall_id": mall_id}, ensure_ascii=False))
@@ -792,7 +928,7 @@ def main() -> int:
     ns = parse_args()
 
     if ns.action != "run":
-        return run_maintenance(ns.action, ns.api_port, ns.mall_id)
+        return run_maintenance(ns.action, ns.api_port, ns.mall_id, mall_name=ns.mall_name)
 
     if platform.system() not in ("Windows", "Darwin"):
         print("仅支持 Windows / macOS", file=sys.stderr)
@@ -800,13 +936,24 @@ def main() -> int:
 
     api_port = probe_zhanfu_api(default_port=ns.api_port)
     if ns.force_restart or api_port is None:
+        # 打开站斧 / 探测未打开：立刻清空已写入的店铺名，再查目录冷启动
+        clear_opening_malls()
         kill_zhanfu()
-        folder, exe = resolve_zhanfu_exe(ns.folder_path)
+        try:
+            folder, exe = resolve_zhanfu_exe(ns.folder_path)
+        except FileNotFoundError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         api_port = ns.api_port
         start_zhanfu(exe, api_port)
         save_api_port(api_port, install_dir=folder)
     else:
-        folder, exe = resolve_zhanfu_exe(ns.folder_path)
+        try:
+            folder, exe = resolve_zhanfu_exe(ns.folder_path)
+        except FileNotFoundError:
+            # 复用已运行实例时可不强求本地 exe；仅打印警告
+            folder, exe = "", ""
+            print("[复用] 站斧已打开，跳过本地 exe 解析")
         print(f"[复用] 跳过杀进程，使用 api_port={api_port}")
 
     client = ZhanfuClient(api_port)
@@ -849,7 +996,10 @@ def main() -> int:
             return 1
         mall_id = client.get_mall_by_name_retry(mall_name)
 
-    existing_port = client.get_webdriver_port_if_open(mall_id)
+    # 写入打开意图后，OpenBrowser 前单次 5s 探测是否已开
+    add_opening_mall(mall_name)
+
+    existing_port = client.get_webdriver_port_if_open(mall_id, mall_name=mall_name)
     if existing_port is not None:
         if ns.force_open:
             print(f"[打开] 店铺已打开 (port={existing_port})，--force-open 重新 OpenBrowser")
@@ -862,6 +1012,7 @@ def main() -> int:
             )
             wd_port, kernel = existing_port, 0
     else:
+        print(f"[打开] 探测未确认已开（≤5s），继续 OpenBrowser: {mall_name}")
         client.open_browser(mall_id, is_open_mall_index=ns.open_mall_index)
         wd_port, kernel = client.get_webdriver_port(mall_id)
 
@@ -891,7 +1042,7 @@ def main() -> int:
     print(json.dumps(result, ensure_ascii=False))
 
     if ns.close:
-        client.close_browser(mall_id)
+        client.close_browser(mall_id, mall_name=mall_name)
         client.exit_client()
 
     return 0

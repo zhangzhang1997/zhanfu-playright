@@ -168,27 +168,28 @@ description: >-
 - **禁止**新建或运行任何 `.py` / `.js` / `.sh` 等可执行脚本文件（含 `_tmp_*.py`、临时业务脚本）
 - **禁止**为完成任务而编写「一次性自动化脚本」
 - **只允许**调用本 Skill 提供的 **HTTP 接口**（见 [reference.md](reference.md)）或 Shell 直接发 HTTP 请求
-- **允许**读写临时**数据文件**（如 `api_port.json`、`mall_cache.json` 状态文件），但数据文件不可执行
+- **允许**读写临时**数据文件**（如 `api_port.json`、`mall_cache.json`、`opening_malls.json` 状态文件），但数据文件不可执行
 
 > Skill 目录下 `scripts/*.py` 仅供人工参考或本地调试；**小龙虾 Agent 在获取端口前不得运行这些脚本**，应直接 POST `http://127.0.0.1:{api_port}`。
 
 ### 2. 通讯失败或关键操作报错：立即结束
 
-出现以下情况，**马上停下并向客户报告**（**`CheckClientOpen` / `GetBrowserList` 登录探测轮询除外，见下节**）：
+出现以下情况，**马上停下并向客户报告**（**`GetBrowserList` 探测轮询**、以及「OpenBrowser 前 `GetBrowserWebDriver` **单次 5s** 超时后仍 `OpenBrowser`」除外，见下节）：
 
 - HTTP **连不上**站斧（连接拒绝、超时、无响应）
-- 除 `CheckClientOpen` / 登录探测用 `GetBrowserList` 外，关键 API 返回失败（`returnObj.success == false`、缺必需字段）
-- Login / GetMallByName / CreateBrowser / SetInstallPlugins / OpenBrowser（`returnObj !== true`）/ GetBrowserWebDriver 失败
+- 除登录/运行态探测用 `GetBrowserList` 外，关键 API 返回失败（`returnObj.success == false`、缺必需字段）
+- Login / GetMallByName / CreateBrowser / SetInstallPlugins / OpenBrowser（`returnObj !== true`）/ GetBrowserWebDriver 失败（**例外**：OpenBrowser **前**探测 `GetBrowserWebDriver` 超时 5s → 仍执行 `OpenBrowser`）
 
 **禁止**：
 
-- 反复重试同一失败操作（`CheckClientOpen` / 登录探测用 `GetBrowserList` 的 **8s 轮询**除外）
+- 反复重试同一失败操作（`GetBrowserList` 的 **8s 轮询**、以及 OpenBrowser 前 `GetBrowserWebDriver` **仅允许单次 5s，超时改走 OpenBrowser**除外）
 - 全盘 / 跨盘符搜索 `站斧.exe`（`where.exe`、`-Recurse`、glob `**\站斧.exe`）
 - 遍历桌面**全部** `.lnk` 或解析**文件名不含「站斧」**的快捷方式（如逐个扫 GitHub、VS Code、其他浏览器快捷方式）
 - 翻代码库「研究」原因
 - 写「等通讯好了再跑」的备用方案或延迟任务
 - 自行换端口 / 换路径 / 换工具碰运气（**例外**：冷启动固定 `--httpport=12678`；**禁止**扫描 8081/8082 等备用端口）
 - 客户仅要求**打开店铺**或**关闭店铺**时，在 `api_port` HTTP 通讯正常的情况下仍执行 `taskkill`、冷启动或 `ExitClient`（**除非客户明确要求重启站斧**）
+- 用 `CheckClientOpen` / `LoadSuccess` / `LoadFailed` **判断站斧是否已打开**（改用 `GetBrowserList`，见下）
 
 ### 3. 获取端口前：只能 HTTP，禁止浏览器工具
 
@@ -209,13 +210,12 @@ description: >-
 
 | action | 用途 |
 |--------|------|
-| `CheckClientOpen` | 客户端是否就绪 |
+| `GetBrowserList` | **判断站斧是否已打开** / 探测登录态 / 列表（**能取到数据 = 站斧已打开**；**禁止**用 `LoadSuccess` 判断） |
 | `Login` | 登录（已登录则跳过；会关闭所有已开店铺） |
-| `GetBrowserList` | 探测登录态 / 列表 |
 | `GetMallByName` | 按名称查店铺（`mallName` / `mall_name` / `name`） |
 | `CreateBrowser` | 创建店铺 |
 | `OpenBrowser` | 打开店铺（成功 `returnObj===true`） |
-| `GetBrowserWebDriver` | 获取 WebDriverPort（须店铺已打开） |
+| `GetBrowserWebDriver` | 获取 WebDriverPort（须店铺已打开；也可探测店铺是否已开） |
 | `CloseBrowser` | 关闭店铺（成功 `returnObj===null`） |
 | `ExitClient` | 退出站斧 |
 | `SetDownLoadPath` | 设置浏览器下载目录 |
@@ -223,6 +223,7 @@ description: >-
 | `ClearCacheFolder` | 清除全部店铺缓存 |
 | `ClearCache` | 清除单个店铺缓存 |
 | `GetWebDriver` | 仅 Selenium；Playwright **跳过** |
+| `CheckClientOpen` | **不再用于判断站斧是否已打开**（勿依赖 `LoadSuccess` / `LoadFailed`） |
 
 HTTP 格式（固定）：
 
@@ -246,22 +247,45 @@ Content-Type: application/json
 
 **默认 API 端口**：`12678`。冷启动时固定使用该端口；启动成功后写入 Skill 目录 [`api_port.json`](api_port.json)（见下节）。
 
-#### HTTP 请求方式（阶段 A · 禁止 curl 试错）
+#### HTTP 请求方式（阶段 A · 禁止 curl / 禁止换工具试错）
 
-**禁止** Windows 下用 `curl` 手工转义 JSON（易出 `模块 undefined 未加载`，且浪费探测时间）。
+**Agent 默认只用 Python `requests`**（稳定、无引号逃逸坑）。**禁止**为同一探测在 PowerShell / curl / Python 之间来回换工具（浪费时间）。
 
-**推荐**（二选一，第一次就用，不要换工具试错）：
+**单次探测超时**：`timeout=1.5` 秒（够判通断，勿用 3～30s 长超时堵死）。
 
-1. **PowerShell** — 手动拼完整 JSON 字符串（`args` 内层用 `\"` 转义）：
+**推荐模板**（直接复制，勿改成复杂转义）：
+
+```python
+import requests, json
+r = requests.post(
+    "http://127.0.0.1:12678",
+    json={"module": "WebDriverModule", "action": "GetBrowserList",
+          "args": json.dumps({"page": 1, "limit": 20})},
+    timeout=1.5,
+)
+print(r.text)
+```
+
+连接拒绝 / 超时 → 视为**站斧未打开**，立刻清空 `opening_malls.json` 并冷启动；**不要**改用 PowerShell 再探一次。
+
+**备选（仅人工调试）** PowerShell 手动拼 JSON：
 
 ```powershell
-$body = '{"module":"WebDriverModule","action":"CheckClientOpen"}'
+$body = '{"module":"WebDriverModule","action":"GetBrowserList","args":"{\"page\":1,\"limit\":20}"}'
 Invoke-RestMethod -Uri "http://127.0.0.1:12678" -Method Post -Body $body -ContentType "application/json"
 ```
 
-2. **Python** — `requests.post(url, json=payload)`，`args` 用 `json.dumps(...)` 生成字符串。
+**禁止** Windows `curl` 手工转义 JSON；**禁止** PowerShell `ConvertTo-Json` 嵌套 `args`。
 
-**禁止** PowerShell `ConvertTo-Json` 嵌套 `args`（会出 `"undefined" is not valid JSON`）。
+#### 打开站斧快速路径（优先按此执行，少读少试）
+
+1. 读 `api_port.json` → 对 `api_port`（默认 12678）发 **一次** 上述 Python `GetBrowserList`（`timeout=1.5`）
+2. 能取到 `mall_list` → 已打开，结束（或继续开店铺）
+3. 无响应 → 清空 `opening_malls.json` → 用 `install_dir`（无效再快捷方式/常见目录；都没有则问客户）定位 `站斧.exe`
+4. `taskkill /f /t /im 站斧.exe` → **最多等 1s**（进程已没则可立刻继续，禁止固定干等 3s）
+5. 启动：`站斧.exe --multip --run_type=web_driver --ipc_type=http --httpport=12678`
+6. **立刻**轮询 `GetBrowserList`（间隔 **0.5s**，总计最多 **8s**）；能取到数据即成功写回 `api_port.json`
+7. 仅「打开站斧」且无开店需求 → **到此结束**，勿继续 OpenBrowser
 
 #### 阶段 B — 拿到 WebDriverPort 之后
 
@@ -279,12 +303,14 @@ Invoke-RestMethod -Uri "http://127.0.0.1:12678" -Method Post -Body $body -Conten
 
 ```
 阶段 A（仅 HTTP，禁止脚本 / 禁止 Playwright / 失败即停）
-  [读 api_port.json → 单次探测该端口] → HTTP 正常则直接继续（开/关店铺均不重启）
-  → 无 HTTP 响应才杀进程+冷启动(12678)并写回 api_port.json
-  → CheckClientOpen（最多 8s）→ GetBrowserList 探测登录（最多 8s）→ [未登录则提示 Login]
+  [读 api_port.json → 单次 GetBrowserList 探测该端口] → 能取到数据则站斧已打开，直接继续（开/关店铺均不重启）
+  → 无 HTTP 响应 = 站斧未打开 → **立刻清空 opening_malls.json** → 再冷启动(12678)
+  → 冷启动前查找 站斧.exe：api_port.json → 桌面快捷方式 → 常见目录；**全部找不到则停止并向客户索要安装目录**（禁止全盘搜）
+  → GetBrowserList 探测运行态/登录（最多 8s；能取到数据=已打开；禁止用 LoadSuccess 判断）→ [未登录则提示 Login]
   → [SetInstallPlugins / SetDownLoadPath 可选，须在 OpenBrowser 前]
-  → 打开：resolve mall_id（缓存 → GetMallByName）→ [已开则询问是否关闭] → OpenBrowser → GetBrowserWebDriver
-  → 关闭：resolve mall_id（缓存 → GetMallByName）→ CloseBrowser
+  → 打开（站斧已打开之后）：写入 opening_malls.json → resolve mall_id → GetBrowserWebDriver **单次 5s** 判是否已开（超时仍 OpenBrowser）→ OpenBrowser → GetBrowserWebDriver
+  → 关闭：resolve mall_id → CloseBrowser → 从 opening_malls.json 去掉该店铺名
+  → 关闭站斧：ExitClient → 清空 opening_malls.json
 
 阶段 B（端口拿到后）
   connect_over_cdp → [设备安全检测 15s] → 业务 Playwright 自动化
@@ -293,20 +319,21 @@ Invoke-RestMethod -Uri "http://127.0.0.1:12678" -Method Post -Body $body -Conten
 ```
 Task Progress:
 - [ ] 1. 收集客户参数（含 mall_name）
-- [ ] 2. 【阶段 A】读 `api_port.json`，对**唯一目标端口**单次 POST（无文件则用 **12678**）；**HTTP 正常则禁止冷启动**（开/关店铺均适用）
-- [ ] 3. 【阶段 A · 仅该端口无 HTTP 响应】读 `install_dir` 定位 `站斧.exe`（无效则走快捷方式/固定路径）→ 命中后写入 `api_port.json` → 杀进程 → 冷启动 `--httpport=12678` → 写回 `api_port.json`
-- [ ] 4. 【阶段 A】CheckClientOpen（**总计最多 8s**，未 success 也继续）
-- [ ] 5. 【阶段 A】`GetBrowserList` 探测登录态（**总计最多 8s**）；仍无法确认则提示客户提供账号密码
+- [ ] 2. 【阶段 A】读 `api_port.json`，对**唯一目标端口**单次 `GetBrowserList`（无文件则用 **12678**）；**能取到数据 = 站斧已打开，禁止冷启动**（开/关店铺均适用；**禁止**用 `LoadSuccess` 判断）
+- [ ] 3. 【阶段 A · 探测到站斧未打开】**立刻清空 `opening_malls.json`** → 查安装目录 → `taskkill`（最多等 1s）→ 冷启动 `--httpport=12678` → **立刻**轮询 `GetBrowserList`（间隔 0.5s，最多 8s）→ 写回 `api_port.json`
+- [ ] 4. 【阶段 A】`GetBrowserList` 探测运行态/登录（间隔 **0.5s**，**总计最多 8s**）；能取到 `mall_list` = 已打开且已登录；仍无法确认则提示客户提供账号密码
+- [ ] 5. 【阶段 A · 打开店铺 · 仅站斧已打开后】将 `mall_name` **写入** `opening_malls.json`（打开意图配置；**禁止**在站斧未打开时写入）
 - [ ] 6. 【阶段 A】resolve mall_id（读 `mall_cache.json` → 未命中则 `GetMallByName` 并写缓存）/ `CreateBrowser`（失败即停）
 - [ ] 7. 【阶段 A】resolve mall_id（关店则跳过 OpenBrowser 相关步骤）
-- [ ] 8. 【阶段 A · 打开店铺】GetBrowserWebDriver 判断是否已打开
+- [ ] 8. 【阶段 A · 打开店铺】`GetBrowserWebDriver` **只请求一次、超时 5s** 判断是否已打开；超时/无端口则**仍执行 OpenBrowser**（禁止二次探测、禁止 15s 长超时）
 - [ ] 9. 【阶段 A · 已打开】询问客户是否需要关闭店铺；未确认不操作
 - [ ] 10. 【阶段 A · 需打开】OpenBrowser（失败即停）→ GetBrowserWebDriver
-- [ ] 11. 【阶段 A · 关闭店铺】CloseBrowser（HTTP 正常时不重启站斧）
-- [ ] 12. 【阶段 B】connect_over_cdp
-- [ ] 13. 【阶段 B · 仅业务自动化】设备安全检测（15s 超时）
-- [ ] 14. 【阶段 B】执行业务自动化
-- [ ] 15. 收尾：CloseBrowser / ExitClient（**仅客户明确要求时** ExitClient）
+- [ ] 11. 【阶段 A · 关闭店铺】CloseBrowser → **从 `opening_malls.json` 去掉该店铺名**（HTTP 正常时不重启站斧）
+- [ ] 12. 【阶段 A · 关闭站斧】ExitClient → **清空 `opening_malls.json`**
+- [ ] 13. 【阶段 B】connect_over_cdp
+- [ ] 14. 【阶段 B · 仅业务自动化】设备安全检测（15s 超时）
+- [ ] 15. 【阶段 B】执行业务自动化
+- [ ] 16. 收尾：CloseBrowser / ExitClient（**仅客户明确要求时** ExitClient；关店/关站斧时同步清理 `opening_malls.json`）
 ```
 
 ---
@@ -324,11 +351,11 @@ Task Progress:
 
 缺少必填项时先询问，**不要猜测账号密码或 IP**。
 
-**站斧安装路径**：冷启动需要 `站斧.exe` 时，**先读** `api_port.json` 的 `install_dir`；无效再走下方「查找站斧.exe」原始逻辑。**任一方式命中后，立即把安装目录写回** `api_port.json`。仅当全部未命中时向客户索要安装目录（`folder_path`，目录内需含 `站斧.exe`）。
+**站斧安装路径**（打开站斧 / 冷启动时）：**先读** `api_port.json` 的 `install_dir` → 无效再查桌面「站斧」快捷方式 → 再查常见安装目录。**任一方式命中后，立即把安装目录写回** `api_port.json`。**快捷方式与常见目录都找不到时，必须停止并向客户索要安装目录**（`folder_path`，目录内需含 `站斧.exe`）；**禁止**全盘搜索或猜测路径。客户提供后验证 `{folder_path}\站斧.exe` 存在再继续。
 
 ### 登录态探测与 Login
 
-站斧启动（或复用 API）且 `CheckClientOpen`（最多 **8s**）之后，**必须在 8s 内**通过 `GetBrowserList` 判断是否已登录：
+站斧启动（或复用 API）后，**必须在 8s 内**通过 `GetBrowserList` 判断站斧是否**已打开**且已登录（**禁止**用 `CheckClientOpen` / `LoadSuccess` / `LoadFailed` 判断）：
 
 ```json
 {"action": "GetBrowserList", "module": "WebDriverModule", "args": "{\"page\":1,\"limit\":20}"}
@@ -336,8 +363,9 @@ Task Progress:
 
 | `GetBrowserList` 结果（8s 内） | 动作 |
 |----------------------|------|
-| `returnObj.success == true` 且能取到 `mall_list` | **已登录**，跳过 `Login`（`Login` 会关闭已开店铺） |
-| `success == false`、`data=null`、无法解析 `mall_list` 或 8s 超时 | **停止**，提示客户：**「站斧未登录，请提供账号和密码」**，等待客户提供后再 `Login` |
+| `returnObj.success == true` 且能取到 `mall_list`（可解析，非 `null`） | **站斧已打开且已登录**，跳过 `Login`（`Login` 会关闭已开店铺） |
+| 有 HTTP 响应但 `success == false`、`data=null`、无法解析 `mall_list` | 站斧进程可能在跑但**未登录** → **停止**，提示客户：**「站斧未登录，请提供账号和密码」**（**禁止**因此冷启动） |
+| 连接拒绝 / 无响应 / 8s 超时仍无任何 HTTP 响应 | **站斧未打开** → 才允许冷启动 |
 | 客户未提供账号密码 | **停止**，不猜测、不擅自登录 |
 
 **不要默认主动索要**登录信息；仅在 `GetBrowserList` 失败且后续需要操作店铺时再向客户索取。
@@ -441,31 +469,34 @@ Login 请求示例：
 
 ## 打开店铺 / 关闭店铺（意图路由 · HTTP 正常则不重启）
 
-客户发送**打开店铺**或**关闭店铺**指令时，**一律先**读 `api_port.json` 并对 `api_port` 做单次 `CheckClientOpen` 探测。
+客户发送**打开店铺**或**关闭店铺**指令时，**一律先**读 `api_port.json` 并对 `api_port` 做单次 `GetBrowserList` 探测（**禁止**用 `LoadSuccess` 判断）。
 
-| 客户意图 | `api_port` HTTP 通讯 | 动作 |
+| 客户意图 | `GetBrowserList` 探测 | 动作 |
 |----------|----------------------|------|
-| **打开店铺** | **正常**（有 HTTP 响应体） | **禁止**杀进程 / 冷启动 / `ExitClient`；直接 HTTP：resolve mall_id → `GetBrowserWebDriver` 判断是否已开 → 见下节「已打开店铺确认」→ 未开则 `OpenBrowser` |
-| **关闭店铺** | **正常** | **禁止**杀进程 / 冷启动 / `ExitClient`；直接 HTTP：resolve mall_id → `CloseBrowser`（`browserId` = `mall_id`） |
-| **创建店铺** | **正常** | **禁止**重启；`CreateBrowser` → 等待同步 → resolve mall_id → `OpenBrowser`（参数见客户指南「七、创建店铺」） |
-| **获取店铺列表** | **正常** | **禁止**重启；`GetBrowserList`（默认 `page=1, limit=10`，可按客户指定分页）→ 展示 `mall_list`；**同时将列表中 `mall_name` → `mall_id` 写入 `mall_cache.json`** |
-| **设置下载目录** | **正常** | **禁止**重启；`SetDownLoadPath`（`FilePath` 由客户提供） |
-| **设置店铺插件** | **正常** | **禁止**重启；`SetInstallPlugins`（须在 `OpenBrowser` 前；`plugin_name` 必填，`chrome_id` 可省略或传 `""`） |
-| **清空插件列表** | **正常** | `SetInstallPlugins([])` → resolve mall_id → **`ClearCache`**（须清本地缓存才生效）→ `OpenBrowser` |
-| **清除全部缓存** | **正常** | 确认后 `ClearCacheFolder`（会关闭所有店铺） |
-| **清除单店缓存** | **正常** | resolve mall_id → 确认后 `ClearCache`（会关闭该店铺） |
-| **打开 / 关闭店铺** | **无响应**（连接拒绝 / 超时） | 才允许冷启动站斧（见「启动站斧」）；**禁止**为关店单独重启（关店只需 HTTP，站斧未运行则先冷启动再继续 HTTP） |
-| **重启站斧** | 任意 | 仅当客户**明确要求**时才 `taskkill` + 冷启动 |
+| **打开店铺** | **能取到数据**（站斧已打开）或有 HTTP 响应 | **禁止**杀进程 / 冷启动 / `ExitClient`；将 `mall_name` 写入 `opening_malls.json` → resolve mall_id → `GetBrowserWebDriver` **单次 5s** 判是否已开 → 未开/超时则 `OpenBrowser` |
+| **关闭店铺** | **能取到数据**或有 HTTP 响应 | **禁止**杀进程 / 冷启动 / `ExitClient`；直接 HTTP：resolve mall_id → `CloseBrowser` → **从 `opening_malls.json` 去掉该店铺名** |
+| **关闭站斧** / `ExitClient` | 任意 | `ExitClient` → **清空 `opening_malls.json`** |
+| **创建店铺** | **能取到数据**或有 HTTP 响应 | **禁止**重启；`CreateBrowser` → 等待同步 → resolve mall_id → `OpenBrowser`（参数见客户指南「七、创建店铺」） |
+| **获取店铺列表** | **能取到数据**或有 HTTP 响应 | **禁止**重启；`GetBrowserList`（默认 `page=1, limit=10`，可按客户指定分页）→ 展示 `mall_list`；**同时将列表中 `mall_name` → `mall_id` 写入 `mall_cache.json`** |
+| **设置下载目录** | **能取到数据**或有 HTTP 响应 | **禁止**重启；`SetDownLoadPath`（`FilePath` 由客户提供） |
+| **设置店铺插件** | **能取到数据**或有 HTTP 响应 | **禁止**重启；`SetInstallPlugins`（须在 `OpenBrowser` 前；`plugin_name` 必填，`chrome_id` 可省略或传 `""`） |
+| **清空插件列表** | **能取到数据**或有 HTTP 响应 | `SetInstallPlugins([])` → resolve mall_id → **`ClearCache`**（须清本地缓存才生效）→ `OpenBrowser` |
+| **清除全部缓存** | **能取到数据**或有 HTTP 响应 | 确认后 `ClearCacheFolder`（会关闭所有店铺）→ **清空 `opening_malls.json`** |
+| **清除单店缓存** | **能取到数据**或有 HTTP 响应 | resolve mall_id → 确认后 `ClearCache`（会关闭该店铺）→ **从 `opening_malls.json` 去掉该店铺名** |
+| **打开站斧** / **打开站斧打开 {店铺}** | **无响应**（站斧未打开） | **立刻清空 `opening_malls.json`** → 查安装目录（快捷方式/常见目录找不到则**向客户索要**）→ 冷启动 → 站斧就绪后再按需写入店铺名并开店铺 |
+| **打开 / 关闭店铺** | **无响应**（连接拒绝 / 超时） | **立刻清空 `opening_malls.json`** → 才允许冷启动站斧（见「启动站斧」）；**禁止**为关店单独重启（关店只需 HTTP，站斧未运行则先冷启动再继续 HTTP） |
+| **重启站斧** | 任意 | 仅当客户**明确要求**时才 `taskkill` + 冷启动 → **立刻清空 `opening_malls.json`** |
 
-> **核心**：开店铺、关店铺都是 **HTTP 操作**；`api_port` 能通讯 = 站斧已在运行，**继续 HTTP 即可**，不要「顺手」重启客户端。
+> **核心**：开店铺、关店铺都是 **HTTP 操作**；`GetBrowserList` **能取到数据** = 站斧**已打开**，**继续 HTTP 即可**，不要「顺手」重启客户端。**禁止**根据 `CheckClientOpen` 的 `LoadSuccess` / `LoadFailed` 判断站斧是否已打开。
 
 ### 关闭店铺流程（阶段 A · 仅 HTTP）
 
-1. 读 `api_port.json` → 单次探测 `CheckClientOpen`
-2. HTTP 正常 → resolve mall_id（读 `mall_cache.json` → 未命中则 `GetMallByName` 并写缓存；失败即停）
+1. 读 `api_port.json` → 单次探测 `GetBrowserList`
+2. 能取到数据或有 HTTP 响应 → resolve mall_id（读 `mall_cache.json` → 未命中则 `GetMallByName` 并写缓存；失败即停）
 3. `CloseBrowser`（`browserId` = `{mall_id}`）；成功时 `returnObj === null`，失败时 `returnObj === false`
-4. **不调用** `ExitClient`（除非客户明确要求退出站斧客户端）
-5. **禁止**因关店而冷启动或杀 `站斧.exe`
+4. **从 `opening_malls.json` 去掉该 `mall_name`**
+5. **不调用** `ExitClient`（除非客户明确要求退出站斧客户端）
+6. **禁止**因关店而冷启动或杀 `站斧.exe`
 
 ```json
 {"action": "CloseBrowser", "module": "WebDriverModule", "browserId": "{mall_id}"}
@@ -473,7 +504,7 @@ Login 请求示例：
 
 ---
 
-## 站斧运行态复用（读本地端口 · 单次探测 · 禁止扫端口）
+## 站斧运行态复用（读本地端口 · 单次 GetBrowserList · 禁止扫端口）
 
 客户要求**打开店铺**、**关闭店铺**或**执行业务自动化**时，**不要默认杀进程重启站斧**，也**禁止**依次试探 8081/8082 等端口。
 
@@ -501,33 +532,64 @@ Login 请求示例：
 | 冷启动前查找 `站斧.exe` | **先读** `install_dir`，验证 `{install_dir}\站斧.exe` 存在则直接用；不存在则走原始查找逻辑 |
 | 原始逻辑命中安装目录 | **立即写入** `install_dir` 到 `api_port.json` |
 | 客户提供 `folder_path` 且验证通过 | **写入** `install_dir` |
-| 探测到 HTTP 已开启 | **刷新写入** `api_port`（保留已有 `install_dir`） |
+| `GetBrowserList` 能取到数据 / 有 HTTP 响应 | **刷新写入** `api_port`（保留已有 `install_dir`） |
 | 冷启动站斧成功 | **写入** `api_port`（若有 `install_dir` 一并保留/更新） |
 
-### 单次探测（仅一个端口）
+### 单次探测（仅一个端口 · 用 GetBrowserList，禁止 LoadSuccess）
 
-对目标端口（本地记录或 12678）发**一次** POST，Body 为正确 JSON 的 `CheckClientOpen`：
+对目标端口（本地记录或 12678）发**一次** POST，Body 为正确 JSON 的 `GetBrowserList`：
 
 ```json
-{"module":"WebDriverModule","action":"CheckClientOpen"}
+{"module":"WebDriverModule","action":"GetBrowserList","args":"{\"page\":1,\"limit\":20}"}
 ```
 
-| HTTP 结果 | 判定 | 动作 |
-|-----------|------|------|
-| **有响应体**（含 `ret=200` / `LoadSuccess` / `LoadFailed` / `ret=500`「模块 undefined 未加载」等） | 站斧 HTTP **已开启** | 记录 `api_port`，**跳过**杀进程与冷启动 |
-| **连接拒绝 / 超时 / 无响应** | HTTP **未开启** | **直接冷启动**（`--httpport=12678`），**禁止**再试其他端口 |
+| HTTP / 业务结果 | 判定 | 动作 |
+|----------------|------|------|
+| `success==true` 且能取到 `mall_list`（可解析） | **站斧已打开**（且已登录） | 记录 `api_port`，**跳过**杀进程与冷启动 |
+| 有 HTTP 响应体，但取不到 `mall_list` / `success=false` | 站斧进程在跑但可能未登录 | 记录 `api_port`，**禁止冷启动**；进入登录提示流程 |
+| **连接拒绝 / 超时 / 无响应** | **站斧未打开** | **立刻清空 `opening_malls.json`** → 再冷启动（`--httpport=12678`），**禁止**再试其他端口 |
 
-> 「模块 undefined 未加载」说明该端口上**已有 HTTP 服务**（多为 JSON 格式错误）；用正确 JSON 重发即可，**不要**换端口。
+> **禁止**再用 `CheckClientOpen` 的 `LoadSuccess` / `LoadFailed` 判断站斧是否已打开。「模块 undefined 未加载」等说明该端口上**已有 HTTP 服务**；用正确 JSON 的 `GetBrowserList` 重发即可，**不要**换端口。
 
 | 场景 | 动作 |
 |------|------|
-| HTTP 已开启 + **打开店铺** | **不重启**；resolve mall_id → 已开确认 → 未开则 `OpenBrowser` |
-| HTTP 已开启 + **关闭店铺** | **不重启**；resolve mall_id → `CloseBrowser` |
-| HTTP 已开启 + 阶段 B 业务 | **不重启**；`GetBrowserWebDriver` 拿端口 |
-| 目标端口无 HTTP 响应 | 冷启动 `--httpport=12678`，写 `api_port.json` |
-| 客户明确要求「重启站斧」 | 允许 `taskkill` + 冷启动 |
+| 站斧已打开 + **打开店铺** | **不重启**；写入 `opening_malls.json` → resolve mall_id → 已开确认 → 未开则 `OpenBrowser` |
+| 站斧已打开 + **关闭店铺** | **不重启**；resolve mall_id → `CloseBrowser` → 清理 `opening_malls.json` |
+| 站斧已打开 + 阶段 B 业务 | **不重启**；`GetBrowserWebDriver` 拿端口 |
+| **打开站斧** / 目标端口无 HTTP 响应 | **立刻清空 `opening_malls.json`** → 查安装目录（找不到则向客户索要）→ 冷启动 `--httpport=12678`，写 `api_port.json` |
+| 客户明确要求「重启站斧」 | 允许 `taskkill` + 冷启动，**立刻清空 `opening_malls.json`** |
 
-> 复用已运行实例时，`CheckClientOpen` 若 `success=true` 直接继续；若为 `LoadFailed` 在 **8s 内**未转 success 则**不继续傻等**，立刻进入 `GetBrowserList`（同样最多 **8s**）。**无论冷启动还是复用，登录探测总耗时不超过约 16s。**
+> 复用已运行实例时，**直接**用 `GetBrowserList`（最多 **8s**）判断是否已打开/已登录。**无论冷启动还是复用，探测总耗时不超过约 8s**（不再先等 `CheckClientOpen` / `LoadSuccess`）。
+
+---
+
+## 打开意图配置 `opening_malls.json`
+
+路径：Skill 目录下 [`opening_malls.json`](opening_malls.json)（与 `SKILL.md` 同级）。
+
+用于记录客户**已发出「打开某店铺」指令**的店铺名；关店 / 关站斧时清理。OpenBrowser 前用 `GetBrowserWebDriver` **统一单次 5s** 探测（与是否已在列表无关）。
+
+```json
+{
+  "malls": ["ztest126"],
+  "updated_at": "2026-07-14T10:00:00"
+}
+```
+
+| 字段 | 说明 |
+|------|------|
+| `malls` | 客户已下达「打开」意图、且尚未通过关店/关站斧清理的店铺名列表 |
+| `updated_at` | 最近一次写入时间 |
+
+| 时机 | 动作 |
+|------|------|
+| 客户发送**打开店铺 / 打开站斧打开 {店铺名}**（**仅当站斧已打开之后**拿到 `mall_name`） | **写入**该 `mall_name`（已存在则跳过） |
+| **打开站斧** / 探测到**站斧未打开**（`GetBrowserList` 无 HTTP 响应） | **立刻清空**整个 `malls` 列表（丢弃此前写入的店铺名），再冷启动 |
+| 客户发送**关闭店铺 {店铺名}** 且 `CloseBrowser` 成功 | **去掉**该 `mall_name` |
+| 客户发送**关闭站斧** / `ExitClient` / 冷启动重启站斧 / `ClearCacheFolder` | **清空**整个 `malls` 列表 |
+| 清除单店缓存 `ClearCache` 成功 | **去掉**该店铺名 |
+
+> `opening_malls.json` 只记店铺名，与 `mall_cache.json`（店铺 ID）无关。**禁止**在站斧未打开时写入店铺名。
 
 ---
 
@@ -579,19 +641,31 @@ Login 请求示例：
 
 ## 已打开店铺的确认（OpenBrowser 前）
 
-客户要求**打开**某店铺时，resolve mall_id 拿到 `mall_id` 后，**先**调 `GetBrowserWebDriver` 判断目标店铺是否已打开：
+客户要求**打开**某店铺时：
+
+1. **立刻**将 `mall_name` 写入 `opening_malls.json`（见「打开意图配置」；站斧须已打开）
+2. resolve mall_id 拿到 `mall_id`
+3. **先**调 `GetBrowserWebDriver` 判断目标店铺是否已打开——**只请求一次，超时固定 5 秒**
 
 ```json
 {"action": "GetBrowserWebDriver", "module": "WebDriverModule", "browserId": "{mall_id}"}
 ```
 
-**判定已打开**：`returnObj.success == true` 且 `WebDriverPort` 有值。
+**判定已打开**：5s 内 `returnObj.success == true` 且 `WebDriverPort` 有值。
+
+### 探测规则（一律单次 5s，禁止加长或重试）
+
+| 步骤 | 规则 |
+|------|------|
+| 次数 / 超时 | **只请求 1 次**，HTTP `timeout=5`；**禁止**先用 15s 再探测、**禁止**连打第二次 |
+| 5s 内拿到端口 | 按「已打开」处理（询问是否关闭） |
+| **5s 超时 / 连接异常 / 无端口** | **视为未开**，**不要结束流程**，**直接 `OpenBrowser`** → 等 15s → 再 `GetBrowserWebDriver`（取端口） |
 
 | 情况 | 动作 |
 |------|------|
-| 目标店铺**未打开** | 直接 `OpenBrowser` → 等 15s → `GetBrowserWebDriver` |
+| 目标店铺**未打开**（含探测 **5s 超时**） | 直接 `OpenBrowser` → 等 15s → `GetBrowserWebDriver` |
 | 目标店铺**已打开** | **必须先询问客户**：「店铺 {mall_name} 已打开（WebDriverPort={port}），是否需要关闭店铺？」 |
-| 客户确认**需要关闭** | `CloseBrowser` → 确认关闭成功后，再询问是否重新 `OpenBrowser`；确认后再 `OpenBrowser` → 等 15s → `GetBrowserWebDriver` |
+| 客户确认**需要关闭** | `CloseBrowser` → 从 `opening_malls.json` 去掉该名 → 确认关闭成功后，再询问是否重新 `OpenBrowser`；确认后再写入配置并 `OpenBrowser` → 等 15s → `GetBrowserWebDriver` |
 | 客户确认**不需要关闭** / 继续使用当前店铺 | **跳过** `OpenBrowser` 与 `CloseBrowser`，直接用现有 `WebDriverPort` 进入阶段 B 或结束 |
 | 客户未明确表态 | **不得**擅自 `OpenBrowser` 或 `CloseBrowser`，等待客户回复 |
 
@@ -599,20 +673,28 @@ Login 请求示例：
 
 - 检测到店铺已打开仍静默调用 `OpenBrowser`（会干扰客户当前页面）
 - 检测到店铺已打开未经确认就调用 `CloseBrowser`
+- OpenBrowser 前因 `GetBrowserWebDriver` **超时**而整流程失败退出（应改走 `OpenBrowser`）
+- OpenBrowser 前对 `GetBrowserWebDriver` **重试或拉长超时**（整体只许 **1 次 × 5s**）
 
-**与客户说「关闭店铺」的区别**：客户**明确说关闭**且 HTTP 正常 → 直接 `CloseBrowser`，无需再问是否关闭；客户**说打开**但检测到已开 → 才须询问是否关闭。
+**与客户说「关闭店铺」的区别**：客户**明确说关闭**且 HTTP 正常 → 直接 `CloseBrowser` 并清理 `opening_malls.json`，无需再问是否关闭；客户**说打开**但检测到已开 → 才须询问是否关闭。
 
 ---
 
 ## 启动站斧（阶段 A · 仅冷启动时）
 
-**仅当** HTTP API 探测全部失败（站斧未运行）时，才执行杀进程 + 启动：
+**仅当** `GetBrowserList` 探测无 HTTP 响应（站斧未打开）时，才执行：
+
+1. **立刻清空 `opening_malls.json`**（打开站斧命令检测到未打开时必须清理已写入的店铺名）
+2. 杀进程：
 
 ```bat
 taskkill /f /t /im 站斧.exe
 ```
 
-等待 3s，再以 WebDriver 参数启动（见上文接口清单）。
+杀进程后**最多等 1s**（可用短轮询看进程是否消失）；进程已退出则**立刻**继续，**禁止**固定干等 3s。
+
+3. 再以 WebDriver 参数启动（见上文接口清单）。
+4. 启动后**立刻**轮询 `GetBrowserList`（间隔 **0.5s**，总计最多 **8s**），端口/列表就绪即继续；**禁止**启动后再固定 sleep 再探测。
 
 ### 查找站斧.exe（冷启动前 · 禁止全盘搜索）
 
@@ -624,11 +706,11 @@ taskkill /f /t /im 站斧.exe
 | 1 | 桌面「站斧」快捷方式 | **仅**按文件名匹配含「站斧」的 `.lnk`，解析其 `TargetPath` 所在目录（见下节） |
 | 2 | `C:\Users\{用户名}\AppData\Local\Programs\ZhanFu\站斧.exe` | `{用户名}` 取当前 Windows 登录名（如 `win`、`Administrator`） |
 | 3 | `C:\Program Files\ZhanFu\站斧.exe` | 固定路径 |
-| 4 | **向客户索要** | 提示：「未找到站斧安装目录，请提供站斧安装路径（含 站斧.exe 的文件夹）」 |
+| 4 | **向客户索要** | **快捷方式与常见目录均未命中时必须停止**，提示：「未找到站斧安装目录，请提供站斧安装路径（含 站斧.exe 的文件夹）」；**禁止**继续瞎猜或全盘搜索 |
 
-**顺序 1～4 任一命中后**：立即把该目录写入 `api_port.json` 的 `install_dir`，再冷启动。
+**顺序 0～3 任一命中后**：立即把该目录写入 `api_port.json` 的 `install_dir`，再冷启动。
 
-客户提供 `folder_path` 后，仅检查 `{folder_path}\站斧.exe` 是否存在；验证通过后**写入** `install_dir`；不存在则**立即结束**。
+**顺序 4**：客户提供 `folder_path` 后，仅检查 `{folder_path}\站斧.exe` 是否存在；验证通过后**写入** `install_dir`；不存在则**立即结束**并再次提示路径无效。
 
 #### 快捷方式解析规则（顺序 1 · 只查名为「站斧」的快捷方式）
 
@@ -654,30 +736,22 @@ taskkill /f /t /im 站斧.exe
 
 ## 阶段 A 操作要点（HTTP only，失败即停）
 
-### CheckClientOpen（特例：总计最多 8s）
+### GetBrowserList（判断站斧是否已打开 + 登录态 · 必做 · 总计最多 8s）
 
-```json
-{"action": "CheckClientOpen", "module": "WebDriverModule"}
-```
-
-- 启动站斧后**轮询** `CheckClientOpen`，间隔 **1s**，**总计最多 8s**（最多 8 次）
-- `returnObj.success == true` → 进入 `GetBrowserList`
-- **8s 内**仍为 `LoadFailed` / `success=false` / 连接异常 → **打印警告，不继续傻等**，**立刻**进入 `GetBrowserList`（不询问客户、不中断流程）
-
-> 仅 `CheckClientOpen` 允许「超时仍继续」；**禁止**将本步骤拉长到 20s 或 10×2s。
-
-### GetBrowserList（登录态探测 · 必做 · 总计最多 8s）
-
-`CheckClientOpen` 阶段结束后**立即**调用，用于判断是否需要 Login：
+**禁止**用 `CheckClientOpen` / `LoadSuccess` / `LoadFailed` 判断站斧是否已打开。冷启动或复用后**直接**轮询 `GetBrowserList`：
 
 ```json
 {"action": "GetBrowserList", "module": "WebDriverModule", "args": "{\"page\":1,\"limit\":20}"}
 ```
 
-- **轮询** `GetBrowserList`，间隔 **1s**，**总计最多 8s**（最多 8 次）
-- `returnObj.success == true` **且** `returnObj.data.mall_list` 可解析（非 `null`）→ **已登录**，**禁止**无故调用 `Login`；**同时将 `mall_list` 中 `mall_name` → `mall_id` 写入 `mall_cache.json`**
-- **8s 内**仍 `success=false`、`data=null`、无法解析 `mall_list` 或 HTTP 异常 → **停止**，提示客户：**「站斧未登录，请提供账号和密码」**；拿到凭证后再 `Login`
+- **轮询** `GetBrowserList`，间隔 **0.5s**，**总计最多 8s**
+- `returnObj.success == true` **且** `returnObj.data.mall_list` 可解析（非 `null`）→ **站斧已打开且已登录**，**禁止**无故调用 `Login`；**同时将 `mall_list` 中 `mall_name` → `mall_id` 写入 `mall_cache.json`**
+- 有 HTTP 响应但 **8s 内**仍 `success=false`、`data=null`、无法解析 `mall_list` → **停止**，提示客户：**「站斧未登录，请提供账号和密码」**；拿到凭证后再 `Login`（**禁止**因此冷启动）
+- 连接拒绝 / 无响应 → **站斧未打开**，走冷启动
 - 客户未提供账号密码 → **停止**，不猜测、不擅自登录
+- **单次请求** `timeout=1.5`；Agent **只用 Python requests**，禁止为通断探测切换 PowerShell/curl
+
+> `CheckClientOpen` **不再作为流程步骤**；勿等待 `LoadSuccess`。
 
 ### Login
 
@@ -691,14 +765,15 @@ taskkill /f /t /im 站斧.exe
 
 ### OpenBrowser（须先过「已打开店铺确认」）
 
-- 目标店铺**未打开** → 可直接 `OpenBrowser`
+- **仅站斧已打开后**再写入 `opening_malls.json`（探测未打开时已清空，禁止未打开就写入）
+- 目标店铺**未打开**（含 OpenBrowser 前探测 **5s 超时**）→ 可直接 `OpenBrowser`
 - 目标店铺**已打开**（客户要求**打开**该店）→ 须先询问客户**是否需要关闭店铺**；确认关闭后再视情况 `CloseBrowser` / `OpenBrowser`（见「已打开店铺的确认」）
-- 客户**明确说关闭店铺**且 HTTP 正常 → 直接 `CloseBrowser`，**不重启**站斧
+- 客户**明确说关闭店铺**且 HTTP 正常 → 直接 `CloseBrowser`，清理 `opening_malls.json`，**不重启**站斧
 - `OpenBrowser` 本身 `returnObj !== true` 或 `ret != 200` → **立即结束**，并**提醒客户**：
 
   > **打开店铺失败，请确认该店铺是否已绑定 IP / 设备。** 可在站斧客户端查看店铺绑定设备后再试。
 
-- `GetBrowserWebDriver` 失败（含「超时未获取到」）→ 同上，**一并提醒检查 IP/设备绑定**；并提醒客户：**首次使用请先在站斧客户端手动打开该店铺以下载内核；不同内核的店铺需分别手动打开一次**
+- `OpenBrowser` **之后**的 `GetBrowserWebDriver` 失败（含「超时未获取到」）→ 同上，**一并提醒检查 IP/设备绑定**；并提醒客户：**首次使用请先在站斧客户端手动打开该店铺以下载内核；不同内核的店铺需分别手动打开一次**
 
 ### GetBrowserWebDriver
 
@@ -706,9 +781,9 @@ taskkill /f /t /im 站斧.exe
 {"action": "GetBrowserWebDriver", "module": "WebDriverModule", "browserId": "{mall_id}"}
 ```
 
-`WebDriverPort` 为空或请求失败 → **立即结束**（禁止循环重试、禁止「再等一会」方案）。
-
-`OpenBrowser` 后允许**单次**固定等待 15s 再调 `GetBrowserWebDriver`（不算重试）；若仍失败则结束。
+- **OpenBrowser 前探测（是否已开）**：**只请求 1 次，`timeout=5`**；超时/无端口 → **仍 `OpenBrowser`**；禁止重试、禁止加长超时
+- **OpenBrowser 后取端口**：`WebDriverPort` 为空或请求失败 → **立即结束**（禁止循环重试、禁止「再等一会」方案）
+- `OpenBrowser` 后允许**单次**固定等待 15s 再调 `GetBrowserWebDriver`（不算重试）；若仍失败则结束。
 
 ---
 
@@ -755,11 +830,15 @@ python scripts/check_device_security.py --port {webdriver_port} --wait --timeout
 {"action": "CloseBrowser", "module": "WebDriverModule", "browserId": "{mall_id}"}
 ```
 
+成功后**从 `opening_malls.json` 去掉该 `mall_name`**。
+
 **退出站斧客户端**（仅客户明确要求「退出站斧」时；开/关店铺**不要**顺带调用）：
 
 ```json
 {"action": "ExitClient", "module": "WebDriverModule", "args": ""}
 ```
+
+成功后（或冷启动重启前）**清空 `opening_malls.json`**。
 
 ---
 
@@ -767,22 +846,23 @@ python scripts/check_device_security.py --port {webdriver_port} --wait --timeout
 
 | 情况 | 动作 |
 |------|------|
-| 目标端口无 HTTP 响应 | 冷启动 `--httpport=12678` 并写 `api_port.json`；仍失败则报告「站斧通讯失败」 |
-| `api_port` HTTP 正常 + **打开店铺** | **不重启**；直接 HTTP 开店铺流程 |
-| `api_port` HTTP 正常 + **关闭店铺** | **不重启**；resolve mall_id → `CloseBrowser` |
+| 目标端口无 HTTP 响应 / **打开站斧且站斧未打开** | **立刻清空 `opening_malls.json`** → 查安装目录（快捷方式/常见目录找不到则向客户索要）→ 冷启动 `--httpport=12678` 并写 `api_port.json`；仍失败则报告「站斧通讯失败」 |
+| `GetBrowserList` 能取到数据 + **打开店铺** | **站斧已打开，不重启**；写入 `opening_malls.json` → HTTP 开店铺流程 |
+| `GetBrowserList` 能取到数据 + **关闭店铺** | **不重启**；resolve mall_id → `CloseBrowser` → 清理 `opening_malls.json` |
 | API 已运行 + 开新店铺 | **不重启**站斧，直接 HTTP 开店铺 |
 | 目标店铺已打开（客户要求**打开**） | **询问客户**是否需要关闭店铺；未确认不调用 `OpenBrowser` / `CloseBrowser` |
-| 客户明确要求关闭已开店铺 | 直接 `CloseBrowser` |
-| GetBrowserList 8s 内仍无法确认登录 | **停止**，提示客户提供账号密码；**禁止**擅自或内测账号 Login |
-| CheckClientOpen 8s 内未 success | **不继续傻等**，立刻进入 GetBrowserList（最多 8s） |
-| OpenBrowser / GetBrowserWebDriver 失败 | 立即结束；`OpenBrowser` 以 `returnObj===true` 判成功；提醒检查 **IP/设备绑定** 及 **是否已手动打开该店铺下载内核**（版本须 ≥ 5.2.11） |
+| OpenBrowser 前 `GetBrowserWebDriver` **5s 超时** | **不结束**；继续 `OpenBrowser`（只许探测 1 次） |
+| 客户明确要求关闭已开店铺 | 直接 `CloseBrowser` → 清理 `opening_malls.json` |
+| 客户明确要求关闭站斧 | `ExitClient` → **清空** `opening_malls.json` |
+| GetBrowserList 8s 内仍无法确认登录（有 HTTP 响应） | **停止**，提示客户提供账号密码；**禁止**擅自或内测账号 Login；**禁止**用 `LoadSuccess` 判断 |
+| OpenBrowser / OpenBrowser 后 GetBrowserWebDriver 失败 | 立即结束；`OpenBrowser` 以 `returnObj===true` 判成功；提醒检查 **IP/设备绑定** 及 **是否已手动打开该店铺下载内核**（版本须 ≥ 5.2.11） |
 | CloseBrowser 返回 `returnObj===false` | 立即结束，报告关闭失败 |
 | 其他关键 API 失败 | 立即结束，原样报告 `returnObj.msg`（`OpenBrowser`/`CloseBrowser` 无 `msg` 时报告 `returnObj` 值） |
-| 拿不到 WebDriverPort | 立即结束，不 retry |
+| OpenBrowser 后拿不到 WebDriverPort | 立即结束，不 retry |
 | 设备安全检测 15s 超时 | 立即结束，告知「没检测成功无法进行自动化」 |
 | CDP 连接失败 | 立即结束，禁止换浏览器 |
 
-**禁止**：重试、翻代码、写备用脚本、写「稍后重跑」方案。
+**禁止**：重试、翻代码、写备用脚本、写「稍后重跑」方案；**禁止**用 `LoadSuccess` 判断站斧是否已打开。
 
 ---
 
